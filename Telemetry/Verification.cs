@@ -64,6 +64,39 @@ namespace Telemetry
                 Require(csvRows.Length>100&&csvRows.Any(x=>x.StartsWith("X7,"))&&csvRows.Any(x=>x.StartsWith("LR24-F,")),"Dual-link CSV missing");
                 summary.AppendLine("PASS Record, replay, backward seek and CSV export");
 
+                var csvLibrary=Path.Combine(directory,"imported");
+                var imported=CsvFlight.Import(csv,csvLibrary);
+                Require(FlightFile.IsRecording(imported.PathName)&&imported.IsCsv&&imported.Kind=="CSV"&&
+                    imported.Label=="acceptance"&&imported.Started==session.Started,"CSV missing from replay library");
+                imported=FlightFile.Inspect(imported.PathName);
+                using(var source=new FlightReplay(session))
+                using(var player=new FlightReplay(imported))
+                {
+                    source.Seek(imported.Duration);
+                    player.Seek(imported.Duration);
+                    for(int link=0;link<2;link++)
+                        foreach(var metric in new[]{Metric.Roll,Metric.RelativeAltitude,Metric.Az})
+                        {
+                            var expected=source.Links[link].Latest(metric);
+                            var actual=player.Links[link].Latest(metric);
+                            Require(expected.HasValue&&actual.HasValue&&expected.Value.At==actual.Value.At&&
+                                Math.Abs(expected.Value.Value-actual.Value.Value)<1e-10,"CSV changed a recorded sample");
+                        }
+                    player.Seek(1000);
+                    Require(player.Position==1000&&player.Links[0].Latest(Metric.Roll).HasValue&&
+                        player.Links[1].Latest(Metric.Roll).Value.At<=1000,"CSV backward seek failed");
+                }
+                string exportedAgain=Path.Combine(directory,"csv-reexport.csv");
+                imported.Export(exportedAgain);
+                Require(File.ReadAllBytes(csv).SequenceEqual(File.ReadAllBytes(exportedAgain)),"CSV re-export changed the source");
+                string invalid=Path.Combine(directory,"invalid.csv");
+                File.WriteAllText(invalid,"link,host_elapsed_ms,metric,value\nX7,0,Roll,invalid");
+                bool rejected=false;
+                try {CsvFlight.Import(invalid,csvLibrary);}
+                catch(InvalidDataException) {rejected=true;}
+                Require(rejected&&Directory.GetFiles(csvLibrary).Length==1,"Invalid CSV left a library entry");
+                summary.AppendLine("PASS CSV import, library entry, original samples, backward seek and invalid input cleanup");
+
                 long now=Clock.Now+5500;
                 engine.Transition(0,"",false,"串口断开",false);
                 Require(!engine.Live[0].Inspect(now).Open&&engine.Live[1].Inspect(now).Open,"Peer link interrupted on disconnect");
