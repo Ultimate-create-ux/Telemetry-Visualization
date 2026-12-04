@@ -1,0 +1,14 @@
+# Build outputs
+*.exe
+*.pdb
+bin/
+obj/
+.vs/
+
+# Local settings, captures, and verification output
+ports.txt
+Flights/
+*.dlt
+*.csv
+.appearance-verification/
+.telemetry-verification/
