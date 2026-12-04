@@ -11,6 +11,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
@@ -42,15 +43,31 @@ namespace Telemetry
         readonly Horizon horizon=new Horizon();
         readonly TextBlock attitudeState=Label("",13,true), flightMode=Label("—",15),
             arrival=Label("—",15), banner=Label("",13), playbackText=Label("",15), emptyFlights=Label("暂无记录",15,true);
-        readonly Button record, simulate, playback, export;
+        readonly Button record, simulate, playback, import, export;
+        readonly Grid playbackIcon=new Grid {Width=18,Height=18,IsHitTestVisible=false};
+        readonly System.Windows.Shapes.Path playGlyph=new System.Windows.Shapes.Path
+            {Data=Geometry.Parse("M 5,2 L 16,9 L 5,16 Z"),Fill=Ink};
+        readonly System.Windows.Shapes.Path pauseGlyph=new System.Windows.Shapes.Path
+            {Data=Geometry.Parse("M 4,3 H 8 V 15 H 4 Z M 10,3 H 14 V 15 H 10 Z"),Fill=Ink,Opacity=0};
         readonly Slider scrub=new Slider {Minimum=0,Maximum=1,Height=24,VerticalAlignment=VerticalAlignment.Center,IsMoveToPointEnabled=true};
         readonly StackPanel flightList=new StackPanel();
         readonly ComboBox relayChoices=new ComboBox(), speeds=new ComboBox();
+        readonly ComboBox[] playbackSelectors=new ComboBox[3];
+        readonly RowDefinition[] playbackRows=new RowDefinition[3];
+        readonly Border[] playbackPanels=new Border[3];
+        readonly TextBlock[] playbackNames=new TextBlock[3], playbackUnits=new TextBlock[3];
+        readonly Meter[] playbackMetrics={Meter.All[(int)Metric.Roll],Meter.All[(int)Metric.RelativeAltitude],Meter.All[(int)Metric.Az]};
+        static readonly Meter HiddenMetric=new Meter(Metric.Count,"不显示","","");
+        static readonly double[] PlaybackRates={0.5,1,2,5,10};
         readonly TextBox relayPort=new TextBox {FontSize=15,MinHeight=34,Width=75,Padding=new Thickness(5)};
         FlightReplay replay;
         FlightFile selectedFlight;
+        FlightListItem renamingFlight;
+        bool refreshAfterRename;
+        Task seekTask=Task.FromResult(0);
         DemoSource demo;
-        bool freeze, split, playing, seeking, scrubSync, updatingScrub, busyRecord, exporting, changingGroup, exiting;
+        bool freeze, split, playing, playbackIconPlaying, seeking, scrubSync, updatingScrub, busyRecord, importing, exporting,
+            changingGroup, changingPlaybackMetrics, exiting;
         int currentPage, source, group;
         readonly int[] ranges={30,30,30};
         readonly long?[] cursors=new long?[3];
@@ -107,6 +124,13 @@ namespace Telemetry
             record=CreateButton("开始录制",async ()=>await ToggleRecording());
             simulate=CreateButton("开启模拟",ToggleDemo);
             playback=CreateButton("播放",TogglePlayback);
+            playbackIcon.Children.Add(playGlyph);
+            playbackIcon.Children.Add(pauseGlyph);
+            playback.Content=playbackIcon;
+            playback.Padding=new Thickness(9,5,9,5);
+            playback.ToolTip="播放";
+            System.Windows.Automation.AutomationProperties.SetName(playback,"播放");
+            import=CreateButton("导入 CSV",async ()=>await ImportFlight());
             export=CreateButton("导出 CSV",async ()=>await ExportFlight());
             header = Header();
             Add(root, header, 0);Add(root,pages,1);
@@ -136,7 +160,23 @@ namespace Telemetry
             timer=new DispatcherTimer(DispatcherPriority.Render) {Interval=TimeSpan.FromMilliseconds(50)};
             timer.Tick+=(s,e)=>Tick();timer.Start();
             Closing+=(s,e)=>Release();
-            PreviewKeyDown+=(s,e)=>{if(e.Key==Key.Escape&&settingsCover.Visibility==Visibility.Visible){settingsCover.Visibility=Visibility.Collapsed;e.Handled=true;}};
+            PreviewKeyDown+=(s,e)=>
+            {
+                if(settingsCover.Visibility==Visibility.Visible)
+                {
+                    if(e.Key==Key.Escape){settingsCover.Visibility=Visibility.Collapsed;e.Handled=true;}
+                    return;
+                }
+                if(e.Key!=Key.F2||currentPage!=2||renamingFlight!=null)return;
+                var items=flightList.Children.OfType<FlightListItem>();
+                var item=items.FirstOrDefault(row=>row.IsKeyboardFocusWithin)??
+                    items.FirstOrDefault(row=>Selector.GetIsSelected(row.OpenButton));
+                if(item!=null){BeginFlightRename(item);e.Handled=true;}
+            };
+            PreviewMouseDown+=(s,e)=>
+            {
+                if(renamingFlight!=null&&!renamingFlight.Editor.IsMouseOver)EndFlightRename(true);
+            };
         }
 
         static T Theme<T>(string key) where T:class {return (T)Application.Current.FindResource(key);}
@@ -172,7 +212,8 @@ namespace Telemetry
         static string Duration(long ms)
         {
             var t=TimeSpan.FromMilliseconds(Math.Max(0,ms));
-            return t.TotalHours>=1?t.ToString(@"hh\:mm\:ss"):t.ToString(@"mm\:ss");
+            return t.TotalHours>=1?((long)t.TotalHours).ToString("00",CultureInfo.InvariantCulture)+t.ToString(@"\:mm\:ss"):
+                t.ToString(@"mm\:ss");
         }
 
         FrameworkElement Header()
@@ -331,11 +372,25 @@ namespace Telemetry
                 {
                     var meter=Meter.All[(int)plot.Metric];
                     var stack=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
-                    stack.Children.Add(Label(meter.Name,15,false,true));stack.Children.Add(Label(meter.Unit,13,true));
+                    var name=Label(meter.Name,15,false,true);
+                    var unit=Label(meter.Unit,13,true);
+                    if(page==2)
+                    {
+                        name.TextWrapping=TextWrapping.Wrap;
+                        name.Margin=new Thickness(0,0,4,0);
+                        playbackNames[i]=name;
+                        playbackUnits[i]=unit;
+                    }
+                    stack.Children.Add(name);stack.Children.Add(unit);
                     label=stack;
                 }
                 Add(row,label,0,0);Add(row,plot,0,1);
                 var box=new Border {BorderThickness=new Thickness(0,1,0,0),BorderBrush=Line,Child=row};
+                if(page==2)
+                {
+                    playbackRows[i]=rows.RowDefinitions[i];
+                    playbackPanels[i]=box;
+                }
                 Add(rows, Register(page, box), i);
             }
             return card;
@@ -392,20 +447,75 @@ namespace Telemetry
             var list=new Grid();Row(list,46);Row(list,0);
             Add(list,Label("记录",18,false,true),0);
             Add(list,CreateButton("刷新",async ()=>await RefreshFlights()).AtRight(),0);
-            var scroll=new ScrollViewer{Content=flightList,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+            var scroll=new ScrollViewer{Content=flightList,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,FocusVisualStyle=null};
             Add(list,scroll,1);Add(page, Register(2, Card(list, new Thickness(13,5,13,12))), 0, 0);
             var workspace=new Grid();Row(workspace,49);Row(workspace,0);Row(workspace,48);
-            var bar=new Grid();Add(bar,playbackText,0);Add(bar,Horizontal(playback,export).AtRight(),0);Add(workspace, Register(2, bar), 0);
+            var bar=new Grid();
+            Col(bar,1,GridUnitType.Auto);
+            var metricLabel=Label("回放指标",13,true);
+            metricLabel.Margin=new Thickness(3,0,8,0);
+            Add(bar,metricLabel,0);
+            for(int i=0;i<playbackSelectors.Length;i++)
+            {
+                int slot=i;
+                Col(bar,1);
+                var select=new ComboBox {DisplayMemberPath="Name",Margin=new Thickness(0,0,7,0),
+                    VerticalAlignment=VerticalAlignment.Center};
+                System.Windows.Automation.AutomationProperties.SetName(select,"回放指标 "+(i+1));
+                select.SelectionChanged+=(s,e)=>
+                {
+                    var meter=select.SelectedItem as Meter;
+                    if(changingPlaybackMetrics||meter==null)return;
+                    playbackMetrics[slot]=meter;
+                    UpdatePlaybackMetrics();
+                };
+                playbackSelectors[i]=select;
+                Add(bar,select,0,i+1);
+            }
+            Add(workspace, Register(2, bar), 0);
             Add(workspace, PlotCard(2), 1);
-            var bottom=new Grid();Col(bottom,1);Col(bottom,93,GridUnitType.Pixel);
-            scrub.Margin=new Thickness(5,4,12,0);
+            UpdatePlaybackMetrics();
+            var bottom=new Grid();
+            Col(bottom,1,GridUnitType.Auto);Col(bottom,1,GridUnitType.Auto);Col(bottom,1);
+            Col(bottom,71,GridUnitType.Pixel);Col(bottom,1,GridUnitType.Auto);
+            playbackText.Text="00:00 / 00:00";
+            playbackText.Margin=new Thickness(2,0,0,0);
+            scrub.Margin=new Thickness(12,0,9,0);
+            System.Windows.Automation.AutomationProperties.SetName(scrub,"播放进度");
             scrub.PreviewMouseLeftButtonDown+=(s,e)=>{updatingScrub=true;playing=false;};
             scrub.PreviewMouseLeftButtonUp+=async (s,e)=>{updatingScrub=false;await Seek((long)scrub.Value);};
             scrub.LostMouseCapture+=async (s,e)=>{if(updatingScrub){updatingScrub=false;await Seek((long)scrub.Value);}};
             scrub.PreviewKeyUp+=async (s,e)=>await Seek((long)scrub.Value);
-            speeds.ItemsSource=new[]{"0.5×","1×","2×"};speeds.SelectedIndex=1;speeds.Margin=new Thickness(0,5,0,5);
-            Add(bottom,scrub,0,0);Add(bottom,speeds,0,1);Add(workspace, Register(2, bottom), 2);
+            speeds.ItemsSource=PlaybackRates.Select(rate=>Decimal(rate,"0.##")+"×").ToArray();
+            speeds.SelectedIndex=1;speeds.Margin=new Thickness(0,5,0,5);
+            System.Windows.Automation.AutomationProperties.SetName(speeds,"播放速度");
+            Add(bottom,playback,0,0);Add(bottom,playbackText,0,1);Add(bottom,scrub,0,2);
+            Add(bottom,speeds,0,3);Add(bottom,Horizontal(import,export),0,4);
+            Add(workspace, Register(2, bottom), 2);
             Add(page,workspace,0,2);return page;
+        }
+
+        void UpdatePlaybackMetrics()
+        {
+            changingPlaybackMetrics=true;
+            for(int i=0;i<playbackMetrics.Length;i++)
+            {
+                var meter=playbackMetrics[i];
+                var selector=playbackSelectors[i];
+                selector.ItemsSource=new[]{HiddenMetric}.Concat(Meter.All.Where(option=>
+                    option==meter||!playbackMetrics.Contains(option))).ToArray();
+                selector.SelectedItem=meter;
+                bool visible=meter!=HiddenMetric;
+                playbackRows[i].Height=visible?new GridLength(1,GridUnitType.Star):new GridLength(0);
+                playbackPanels[i].Visibility=visible?Visibility.Visible:Visibility.Collapsed;
+                if(!visible)continue;
+                charts[2][i].Metric=meter.Id;
+                Text(playbackNames[i],meter.Name);
+                Text(playbackUnits[i],meter.Unit);
+                playbackUnits[i].Visibility=meter.Unit.Length==0?Visibility.Collapsed:Visibility.Visible;
+            }
+            changingPlaybackMetrics=false;
         }
 
         void BuildSettings()
@@ -625,30 +735,65 @@ namespace Telemetry
             try
             {
                 files=await Task.Run(()=>Directory.Exists(recordings)
-                    ? Directory.GetFiles(recordings,"*.dlt").Where(p=>p!=active).OrderByDescending(p=>p,StringComparer.Ordinal)
-                        .Select(ReadFlight).Where(f=>f!=null).ToArray()
+                    ? Directory.EnumerateFiles(recordings).Where(p=>p!=active&&FlightFile.IsRecording(p))
+                        .Select(ReadFlight).Where(f=>f!=null).OrderByDescending(f=>f.Started).ToArray()
                     : new FlightFile[0]);
             }
             catch(IOException){Announce("读取飞行记录失败");return;}
             catch(UnauthorizedAccessException){Announce("飞行记录目录不可读");return;}
             if(version!=flightRequest||exiting)return;
+            if(renamingFlight!=null){refreshAfterRename=true;return;}
             flightList.Children.Clear();
             if(files.Length==0){emptyFlights.Margin=new Thickness(5,10,0,0);flightList.Children.Add(emptyFlights);return;}
-            foreach(var item in files)
+            foreach(var flight in files)
             {
-                var button=CreateButton(item.Label+"  ·  "+item.Kind,()=>OpenFlight(item));
-                button.HorizontalAlignment=HorizontalAlignment.Stretch;
-                button.HorizontalContentAlignment=HorizontalAlignment.Left;
-                button.Tag=item.PathName;
-                button.ToolTip=Duration(item.Duration)+" · "+item.Size+(item.Partial?" · 部分记录可回放":"");
-                flightList.Children.Add(button);
+                var item=new FlightListItem(flight,Duration(flight.Duration)+" · "+flight.Size+
+                    (flight.Partial?" · 部分记录可回放":""),()=>OpenFlight(flight),BeginFlightRename);
+                item.Editor.PreviewKeyDown+=(s,e)=>
+                {
+                    if(e.Key!=Key.Enter&&e.Key!=Key.Escape)return;
+                    e.Handled=true;
+                    EndFlightRename(e.Key==Key.Enter);
+                    item.OpenButton.Focus();
+                };
+                item.Editor.LostFocus+=(s,e)=>{if(renamingFlight==item)EndFlightRename(true);};
+                flightList.Children.Add(item);
             }
             UpdateFlightSelection();
+        }
+
+        void BeginFlightRename(FlightListItem item)
+        {
+            if(exiting||currentPage!=2||renamingFlight==item||!flightList.Children.Contains(item))return;
+            EndFlightRename(true);
+            renamingFlight=item;
+            item.BeginEdit();
+        }
+
+        void EndFlightRename(bool save)
+        {
+            var item=renamingFlight;
+            if(item==null)return;
+            renamingFlight=null;
+            string name=item.Editor.Text.Trim();
+            if(save&&name.Length>0&&name!=item.DisplayName)
+            {
+                try {item.SaveName(name);}
+                catch(IOException) {Announce("记录名称保存失败");}
+                catch(UnauthorizedAccessException) {Announce("记录目录不可写");}
+            }
+            item.EndEdit();
+            if(refreshAfterRename)
+            {
+                refreshAfterRename=false;
+                if(!exiting){var ignored=RefreshFlights();}
+            }
         }
 
         static FlightFile ReadFlight(string p)
         {
             try{return FlightFile.Inspect(p);}
+            catch(InvalidDataException){return null;}
             catch(IOException){return null;}
             catch(UnauthorizedAccessException){return null;}
             catch(ArgumentOutOfRangeException){return null;}
@@ -658,51 +803,126 @@ namespace Telemetry
         {
             if(seeking)return;
             if(replay!=null)replay.Dispose();
-            selectedFlight=null;replay=null;
+            selectedFlight=null;replay=null;playing=false;
             try {replay=new FlightReplay(item);replay.Seek(0);selectedFlight=item;}
-            catch(IOException){if(replay!=null)replay.Dispose();replay=null;UpdateFlightSelection();Announce("读取记录失败");return;}
+            catch(Exception error)
+            {
+                if(!(error is IOException||error is InvalidDataException||error is UnauthorizedAccessException))throw;
+                if(replay!=null)replay.Dispose();
+                replay=null;UpdateFlightSelection();Announce("读取记录失败");return;
+            }
             UpdateFlightSelection();
-            playing=true;updatingScrub=false;
+            playing=item.Duration>0;updatingScrub=false;
+            lastTick=Clock.Now;
             scrub.Maximum=Math.Max(1,item.Duration);
             scrub.Value=0;
+            UpdatePlaybackIcon();
         }
 
         void UpdateFlightSelection()
         {
             string selectedPath=selectedFlight==null?null:selectedFlight.PathName;
-            foreach(var button in flightList.Children.OfType<Button>())
-                Select(button,string.Equals((string)button.Tag,selectedPath,StringComparison.OrdinalIgnoreCase));
+            foreach(var item in flightList.Children.OfType<FlightListItem>())
+            {
+                bool selected=string.Equals(item.Flight.PathName,selectedPath,StringComparison.OrdinalIgnoreCase);
+                Select(item.OpenButton,selected);
+                if(selected)item.BringIntoView();
+            }
         }
 
         void TogglePlayback()
         {
             if(replay==null||seeking)return;
             if(replay.Position>=selectedFlight.Duration)
-            {var ignored=Seek(0);playing=true;return;}
-            playing=!playing;
+            {
+                if(selectedFlight.Duration==0)return;
+                Seek(0);
+                playing=true;
+            }
+            else playing=!playing;
+            lastTick=Clock.Now;
+            UpdatePlaybackIcon();
         }
 
-        async Task Seek(long ms)
+        void UpdatePlaybackIcon()
         {
-            if(replay==null||seeking||scrubSync)return;
+            if(playbackIconPlaying==playing)return;
+            playbackIconPlaying=playing;
+            string action=playing?"暂停":"播放";
+            playback.ToolTip=action;
+            System.Windows.Automation.AutomationProperties.SetName(playback,action);
+            FadeGlyph(playGlyph,playing?0:1);
+            FadeGlyph(pauseGlyph,playing?1:0);
+            Select(playback,playing);
+        }
+
+        void FadeGlyph(UIElement glyph,double opacity)
+        {
+            double from=glyph.Opacity;
+            glyph.BeginAnimation(UIElement.OpacityProperty,null);
+            glyph.Opacity=opacity;
+            if(AnimationsEnabled)
+                glyph.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(from,opacity,TimeSpan.FromMilliseconds(170))
+                    {EasingFunction=new QuadraticEase {EasingMode=EasingMode.EaseInOut},FillBehavior=FillBehavior.Stop});
+        }
+
+        Task Seek(long ms)
+        {
+            if(replay==null||seeking||scrubSync)return seekTask;
+            seekTask=SeekFlight(replay,Math.Min(ms,selectedFlight.Duration));
+            return seekTask;
+        }
+
+        async Task SeekFlight(FlightReplay player,long position)
+        {
             seeking=true;
-            var player=replay;
-            try {await Task.Run(()=>player.Seek(Math.Min(ms,selectedFlight.Duration)));}
-            catch(IOException){Announce("读取记录失败");playing=false;}
-            finally {seeking=false;}
+            try {await Task.Run(()=>player.Seek(position));}
+            catch(Exception error)
+            {
+                if(!(error is IOException||error is InvalidDataException||error is UnauthorizedAccessException))throw;
+                Announce("读取记录失败");playing=false;
+            }
+            finally {seeking=false;if(exiting)player.Dispose();}
+        }
+
+        async Task ImportFlight()
+        {
+            if(importing)return;
+            var dialog=new OpenFileDialog {Filter="CSV (*.csv)|*.csv",CheckFileExists=true};
+            if(dialog.ShowDialog(this)!=true)return;
+            await ImportFlightFile(dialog.FileName);
+        }
+
+        async Task ImportFlightFile(string path)
+        {
+            importing=true;import.IsEnabled=false;
+            try
+            {
+                var flight=await Task.Run(()=>CsvFlight.Import(path,recordings));
+                if(exiting)return;
+                await RefreshFlights();
+                await seekTask;
+                if(exiting)return;
+                OpenFlight(flight);
+                if(selectedFlight==flight)Announce("CSV 已导入");
+            }
+            catch(InvalidDataException error){Announce(error.Message);}
+            catch(IOException){Announce("读写 CSV 失败");}
+            catch(UnauthorizedAccessException){Announce("CSV 或记录目录无法访问");}
+            finally {importing=false;import.IsEnabled=true;}
         }
 
         async Task ExportFlight()
         {
             var flight=selectedFlight;
-            if(flight==null)return;
+            if(flight==null||exporting)return;
             var dialog=new SaveFileDialog {Filter="CSV (*.csv)|*.csv",FileName=System.IO.Path.GetFileNameWithoutExtension(flight.PathName)+".csv"};
             if(dialog.ShowDialog(this)!=true)return;
             exporting=true;export.IsEnabled=false;
             try {await Task.Run(()=>flight.Export(dialog.FileName));Announce("CSV 已导出");}
             catch(IOException){Announce("导出失败");}
             catch(UnauthorizedAccessException){Announce("导出目录不可写");}
-            finally {exporting=false;export.IsEnabled=true;}
+            finally {exporting=false;export.IsEnabled=selectedFlight!=null;}
         }
 
         void Announce(string message)
@@ -730,28 +950,38 @@ namespace Telemetry
             int page=currentPage;
             long plotTime=page==1&&freeze?frozen:now;
             LinkData[] plotData=engine.Live;
+            int lastPlot=2;
             if(page==2)
             {
-                playback.IsEnabled=replay!=null&&!seeking;export.IsEnabled=selectedFlight!=null&&!exporting;
-                playback.Content=playing?"暂停":"播放";
+                playback.IsEnabled=replay!=null&&!seeking&&selectedFlight.Duration>0;
+                scrub.IsEnabled=replay!=null&&selectedFlight.Duration>0;
+                export.IsEnabled=selectedFlight!=null&&!exporting;
                 if(replay!=null&&!seeking)
                 {
                     if(playing)
                     {
-                        double speed=speeds.SelectedIndex==0?.5:speeds.SelectedIndex==2?2:1;
+                        double speed=PlaybackRates[Math.Max(0,speeds.SelectedIndex)];
                         try{replay.Seek(Math.Min(selectedFlight.Duration,replay.Position+(long)(Math.Max(0,now-lastTick)*speed)));}
-                        catch(IOException){playing=false;Announce("读取记录失败");}
+                        catch(Exception error)
+                        {
+                            if(!(error is IOException||error is InvalidDataException||error is UnauthorizedAccessException))throw;
+                            playing=false;Announce("读取记录失败");
+                        }
                         if(replay.Position>=selectedFlight.Duration)playing=false;
                     }
                     if(!updatingScrub)
                     {scrubSync=true;scrub.Value=replay.Position;scrubSync=false;}
-                    Text(playbackText,selectedFlight.Label+"  ·  "+Duration(replay.Position)+" / "+Duration(selectedFlight.Duration));
+                    Text(playbackText,Duration(updatingScrub?(long)scrub.Value:replay.Position)+" / "+Duration(selectedFlight.Duration));
                 }
-                Select(playback,replay!=null&&playing);
+                else if(replay==null)Text(playbackText,"00:00 / 00:00");
+                UpdatePlaybackIcon();
                 plotTime=replay==null||seeking?0:replay.Position;
                 plotData=replay==null||seeking?null:replay.Links;
+                lastPlot=Array.FindLastIndex(playbackMetrics,meter=>meter!=HiddenMetric);
             }
-            for(int i=0;i<3;i++)charts[page][i].Draw(plotData,plotTime,ranges[page],page==1&&split,i==2,cursors[page]);
+            for(int i=0;i<=lastPlot;i++)
+                if(page!=2||playbackMetrics[i]!=HiddenMetric)
+                    charts[page][i].Draw(plotData,plotTime,ranges[page],page==1&&split,i==lastPlot,cursors[page]);
             lastTick=now;
 
             var recording=engine.Recorder;
@@ -833,6 +1063,7 @@ namespace Telemetry
         void Release()
         {
             exiting=true;timer.Stop();
+            EndFlightRename(true);
             if(replay!=null&&!seeking)replay.Dispose();
             engine.Dispose();
         }

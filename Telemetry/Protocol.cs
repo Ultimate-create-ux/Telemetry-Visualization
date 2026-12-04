@@ -437,6 +437,15 @@ namespace Telemetry
         public void ClearHistory()
         {lock(this) foreach(var metric in metrics)metric.Clear();}
 
+        public void ImportSample(Metric metric,Sample point)
+        {
+            lock(this)
+            {
+                generation=point.Segment;
+                metrics[(int)metric].Add(point);
+            }
+        }
+
         public LinkInfo Inspect(long at)
         {
             lock (this)

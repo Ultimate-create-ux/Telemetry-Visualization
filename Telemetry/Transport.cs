@@ -304,13 +304,22 @@ namespace Telemetry
         public long Duration;
         public bool Partial;
         public long Bytes;
-        public string Label { get { return Started.ToLocalTime().ToString("yyyy-MM-dd  HH:mm:ss",CultureInfo.InvariantCulture); } }
-        public string Kind { get { return Demo ? "模拟" : "飞行"; } }
+        public bool IsCsv { get { return HasExtension(PathName,".csv"); } }
+        public bool CsvRequiresSort;
+        public string Label { get { return IsCsv ? Path.GetFileNameWithoutExtension(PathName) :
+            Started.ToLocalTime().ToString("yyyy-MM-dd  HH:mm:ss",CultureInfo.InvariantCulture); } }
+        public string Kind { get { return IsCsv ? "CSV" : Demo ? "模拟" : "飞行"; } }
         public string Size { get { return (Bytes/1024.0).ToString("F0",CultureInfo.InvariantCulture)+" KB"; } }
+
+        static bool HasExtension(string path,string extension)
+        {return string.Equals(Path.GetExtension(path),extension,StringComparison.OrdinalIgnoreCase);}
+
+        public static bool IsRecording(string path) {return HasExtension(path,".dlt")||HasExtension(path,".csv");}
 
         public static FlightFile Inspect(string path)
         {
             var result=new FlightFile {PathName=path,Bytes=new FileInfo(path).Length};
+            if(result.IsCsv) {CsvFlight.Inspect(result);return result;}
             using(var input=Open(path))
             {
                 if(input.ReadInt32()!=FlightRecorder.Magic) throw new InvalidDataException("无法识别该记录");
@@ -362,9 +371,10 @@ namespace Telemetry
             string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
             try
             {
-                using(var output=new StreamWriter(temp,false,new UTF8Encoding(true),65536))
+                if(IsCsv) File.Copy(PathName,temp);
+                else using(var output=new StreamWriter(temp,false,new UTF8Encoding(true),65536))
                 {
-                    output.WriteLine("link,host_utc,host_elapsed_ms,mavlink_message_id,system_id,component_id,source_time,source_time_unit,sensor,metric,value,unit,segment");
+                    output.WriteLine(CsvFlight.Header);
                     var data=new[]{new LinkData(),new LinkData()};
                     for(int i=0;i<2;i++)
                     {
@@ -391,27 +401,59 @@ namespace Telemetry
     {
         readonly FlightFile file;
         IEnumerator<RecordBlock> blocks;
+        IEnumerator<CsvPoint> points;
         RecordBlock next;
+        bool hasPoint;
         public LinkData[] Links {get;private set;}
         public long Position {get;private set;}
 
-        public FlightReplay(FlightFile file) {this.file=file;Reset();}
+        public FlightReplay(FlightFile file)
+        {
+            this.file=file;
+            try {Reset();}
+            catch {Dispose();throw;}
+        }
         void Reset()
         {
-            if(blocks!=null) blocks.Dispose();
-            blocks=file.Blocks().GetEnumerator();
+            Dispose();
             Links=new[]{new LinkData(),new LinkData()};
-            next=blocks.MoveNext()?blocks.Current:null; Position=0;
+            if(file.IsCsv)
+            {
+                var samples=CsvFlight.Read(file.PathName);
+                if(file.CsvRequiresSort)samples=samples.OrderBy(point=>point.Sample.At);
+                points=samples.GetEnumerator();
+                hasPoint=points.MoveNext();
+            }
+            else
+            {
+                blocks=file.Blocks().GetEnumerator();
+                next=blocks.MoveNext()?blocks.Current:null;
+            }
+            Position=0;
         }
 
         public void Seek(long time)
         {
             if(time<Position) Reset();
-            while(next!=null && next.At<=time) {FlightFile.Apply(next,Links);next=blocks.MoveNext()?blocks.Current:null;}
+            if(file.IsCsv)
+            {
+                while(hasPoint&&points.Current.Sample.At<=time)
+                {
+                    var point=points.Current;
+                    Links[point.Link].ImportSample(point.Metric,point.Sample);
+                    hasPoint=points.MoveNext();
+                }
+            }
+            else
+                while(next!=null && next.At<=time) {FlightFile.Apply(next,Links);next=blocks.MoveNext()?blocks.Current:null;}
             Position=time;
         }
 
-        public void Dispose() { if(blocks!=null) blocks.Dispose(); }
+        public void Dispose()
+        {
+            if(blocks!=null)blocks.Dispose();
+            if(points!=null)points.Dispose();
+        }
     }
 
     sealed class Engine : IDisposable
